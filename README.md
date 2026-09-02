@@ -17,6 +17,8 @@ It is intentionally narrow:
 
 The config format targets current `sing-box` 1.13.x.
 
+Alpine 3.23+ is supported.
+
 ## Build
 
 ```bash
