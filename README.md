@@ -33,6 +33,8 @@ build-linux.bat
 
 It creates both `hbot-linux-amd64` and `hbot-linux-arm64`.
 
+GitHub Actions: **Actions → Build Linux → Run workflow**. Pushes to `master` or `main` and `v*` tags also trigger the build. Download the two individual binaries from the run's **Artifacts** section. The workflow does not publish a Release or deploy anything.
+
 ## Publish
 
 Create a GitHub Release and upload only these assets:
@@ -110,12 +112,13 @@ After setup, it opens the function menu:
 8) stop
 9) test
 10) remove
+11) dns
 0) exit
 ```
 
 Command mode is intentionally disabled. Use `sudo hbot`, not `hbot add` or `hbot restart`.
 
-If the server has no `systemctl`, hbot starts sing-box itself in the background:
+If OpenRC has a service for sing-box, hbot uses `rc-service`. If no supported service manager is available, hbot starts sing-box itself in the background:
 
 - pid: `/etc/hbot/sing-box.pid`
 - log: `/etc/hbot/sing-box.log`
@@ -211,13 +214,19 @@ Only selected profiles get explicit rules. Profiles without rules keep the defau
 
 ## Test Nodes
 
-Choose `test` to test all saved profiles and HTTP exits at once.
+Choose `9) test` to check saved profiles and HTTP exits. This is read-only and requires `sing-box` in `PATH`.
 
-- profile nodes: TCP connect to the saved server and profile port
-- HTTP exits: TCP connect to the HTTP outbound server and port
-- timeout: 5 seconds per node
+1. TCP (5 seconds): profiles use `127.0.0.1`, falling back to `::1`, to avoid hairpin NAT. HTTP exits use their configured address.
+2. HTTPS (25 seconds including startup, up to three clients at once): hbot runs a temporary sing-box client with the saved SS, VLESS Reality or HTTP exit settings. It uses an authenticated loopback listener and passes the configuration via stdin. The client never falls back to a direct outbound.
+3. `PASS` requires an HTTPS 200 response containing an IP address from `api.ipify.org`. The service sees the egress IP. The reported duration includes the protocol and HTTPS exchanges, not client startup. A failed request does not by itself distinguish authentication, DNS, routing and test-site failures.
 
-The test runs concurrently and prints `OK` or `FAIL` with latency or error details.
+The configured rule and the observed IP are separate. Use `5) rules` to assign an exit; testing does not change routing. Public port forwarding, firewall access and latency from your Windows computer still need testing from that computer.
+
+## DNS
+
+On HTTPS failure, hbot also attempts an independent DNS lookup for the test hostname. Use `11) dns` to run the check separately. It supports the system resolver when there is no DNS section, or a single simple UDP/TLS DNS server specified by IP. It does not simulate custom DNS routing.
+
+If the current lookup fails and `1.1.1.1:53` succeeds, hbot offers to switch to **unencrypted UDP**. The default answer is no. If confirmed, hbot backs up the config, preserves the DNS tag and unrelated settings, checks the config, then restarts sing-box. A failed check or restart triggers rollback. Working resolvers and complex configurations are left unchanged. Run `9) test` again to verify the full path.
 
 ## Remove Nodes
 

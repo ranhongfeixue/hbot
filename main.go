@@ -120,18 +120,22 @@ type outboundInfo struct {
 }
 
 type nodeTestTarget struct {
-	Kind   string
-	Type   string
-	Name   string
-	Tag    string
-	Server string
-	Port   int
+	Kind    string
+	Type    string
+	Name    string
+	Tag     string
+	Server  string
+	Port    int
+	Profile *profile
+	Exit    map[string]any
+	Route   string
 }
 
 type nodeTestResult struct {
 	Target   nodeTestTarget
 	Duration time.Duration
 	Err      error
+	HTTPS    probeResult
 }
 
 type routeCleanupResult struct {
@@ -268,6 +272,7 @@ func cmdPanel(app appConfig, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stdout, "  8) stop")
 		fmt.Fprintln(stdout, "  9) test")
 		fmt.Fprintln(stdout, "  10) remove")
+		fmt.Fprintln(stdout, "  11) dns")
 		fmt.Fprintln(stdout, "  0) exit")
 		choice, err := promptLine(reader, stdout, "Choice: ")
 		if err != nil {
@@ -315,10 +320,14 @@ func cmdPanel(app appConfig, stdout, stderr io.Writer) error {
 			if err := removeInteractive(app, reader, stdout, stderr); err != nil {
 				fmt.Fprintf(stderr, "error: %v\n", err)
 			}
+		case "11", "dns":
+			if err := dnsInteractive(app, reader, stdout, stderr); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+			}
 		case "0", "q", "quit", "exit":
 			return nil
 		default:
-			fmt.Fprintln(stdout, "please choose add, export, status, add exit, rules, restart, start, stop, test, remove, or exit")
+			fmt.Fprintln(stdout, "please choose add, export, status, add exit, rules, restart, start, stop, test, remove, dns, or exit")
 		}
 	}
 }
@@ -377,6 +386,16 @@ func restartSingBox(app appConfig, stdout, stderr io.Writer) error {
 		return err
 	}
 	warnBBR(stderr)
+	return restartCheckedService(app, stdout, stderr)
+}
+
+func restartCheckedService(app appConfig, stdout, stderr io.Writer) error {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	if usesOpenRC(app) {
+		return runProgram(stdout, stderr, "rc-service", app.service, "restart")
+	}
 	if _, err := exec.LookPath("systemctl"); err == nil {
 		if err := runSystemctl(app.service, "restart", stdout, stderr); err == nil {
 			return nil
@@ -404,6 +423,9 @@ func startSingBox(app appConfig, stdout, stderr io.Writer) error {
 	if err := cmdCheck(app, nil, stdout, stderr); err != nil {
 		return err
 	}
+	if usesOpenRC(app) {
+		return runProgram(stdout, stderr, "rc-service", app.service, "start")
+	}
 	if _, err := exec.LookPath("systemctl"); err == nil {
 		if err := runSystemctl(app.service, "start", stdout, stderr); err == nil {
 			return nil
@@ -425,6 +447,9 @@ func stopSingBox(app appConfig, stdout, stderr io.Writer) error {
 	if runtime.GOOS != "linux" {
 		return nil
 	}
+	if usesOpenRC(app) {
+		return runProgram(stdout, stderr, "rc-service", app.service, "stop")
+	}
 	if _, err := exec.LookPath("systemctl"); err == nil {
 		if err := runSystemctl(app.service, "stop", stdout, stderr); err == nil {
 			return nil
@@ -442,9 +467,19 @@ func stopSingBox(app appConfig, stdout, stderr io.Writer) error {
 	return stopManagedSingBox(app, stdout, stderr)
 }
 
+func usesOpenRC(app appConfig) bool {
+	if _, err := exec.LookPath("rc-service"); err != nil {
+		return false
+	}
+	return exec.Command("rc-service", "--exists", app.service).Run() == nil
+}
+
 func enableSingBoxAtBoot(app appConfig, stdout, stderr io.Writer) error {
 	if runtime.GOOS != "linux" {
 		return nil
+	}
+	if usesOpenRC(app) {
+		return runProgram(stdout, stderr, "rc-update", "add", app.service, "default")
 	}
 	if _, err := exec.LookPath("systemctl"); err == nil {
 		return runSystemctl(app.service, "enable", stdout, stderr)
@@ -1140,20 +1175,42 @@ func testNodesInteractive(app appConfig, stdout io.Writer) error {
 		fmt.Fprintln(stdout, "  none")
 		return nil
 	}
-	fmt.Fprintf(stdout, "timeout: %s\n", defaultNodeTestTimeout)
+	fmt.Fprintln(stdout, "Profiles: loopback (not public reachability). HTTP exits: remote.")
+	fmt.Fprintf(stdout, "TCP: %s; HTTPS via each node: %s (%s)\n", defaultNodeTestTimeout, probeURL, probeTimeout)
 	results := testNodeTargets(targets, defaultNodeTestTimeout)
+	probeNodes(results)
 	okCount := 0
+	httpsFailed := false
 	for _, result := range results {
 		target := formatNodeTestTarget(result.Target)
 		address := firstNonEmpty(nodeTestAddress(result.Target), "<missing address>")
+		fmt.Fprintf(stdout, "  %s  %s", target, address)
+		if result.Target.Kind == "profile" {
+			fmt.Fprintf(stdout, "  configured=%s", result.Target.Route)
+		}
+		fmt.Fprintln(stdout)
 		if result.Err != nil {
-			fmt.Fprintf(stdout, "  FAIL %s  %s  %s\n", target, address, formatNodeTestError(result.Err))
+			fmt.Fprintf(stdout, "    TCP FAIL: %s; HTTPS skipped\n", formatNodeTestError(result.Err))
+			continue
+		}
+		fmt.Fprintf(stdout, "    TCP OK %s", formatDuration(result.Duration))
+		if result.HTTPS.Err != nil {
+			httpsFailed = true
+			fmt.Fprintf(stdout, "  HTTPS FAIL: %s\n", formatNodeTestError(result.HTTPS.Err))
 			continue
 		}
 		okCount++
-		fmt.Fprintf(stdout, "  OK   %s  %s  %s\n", target, address, formatDuration(result.Duration))
+		fmt.Fprintf(stdout, "  HTTPS %d %s  exit IP: %s  PASS\n", result.HTTPS.Status, formatDuration(result.HTTPS.Duration), result.HTTPS.IP)
 	}
 	fmt.Fprintf(stdout, "done: %d ok, %d failed\n", okCount, len(results)-okCount)
+	if httpsFailed {
+		fmt.Fprintln(stdout, "TCP alone does not verify the handshake. Check client settings, DNS (11), exit and test site availability.")
+		if cfg, err := loadConfig(app.configPath); err == nil {
+			if dns, err := simpleDNS(cfg); err == nil {
+				reportDNS(stdout, dns)
+			}
+		}
+	}
 	return nil
 }
 
@@ -1167,25 +1224,44 @@ func collectNodeTestTargets(app appConfig) ([]nodeTestTarget, error) {
 		return nil, err
 	}
 
-	outbounds := httpOutbounds(cfg)
+	outbounds, _ := cfg["outbounds"].([]any)
+	routes := inboundExitMap(cfg)
+	route, _ := cfg["route"].(map[string]any)
+	fallback, _ := route["final"].(string)
+	if fallback == "" && len(outbounds) > 0 {
+		first, _ := outbounds[0].(map[string]any)
+		fallback, _ = first["tag"].(string)
+	}
+	fallback = firstNonEmpty(fallback, "default") + " (no inbound rule)"
 	targets := make([]nodeTestTarget, 0, len(st.Profiles)+len(outbounds))
+	// Public addresses are for clients; the server's NAT may not support hairpinning.
 	for _, p := range st.Profiles {
 		targets = append(targets, nodeTestTarget{
-			Kind:   "profile",
-			Type:   p.Type,
-			Name:   p.Name,
-			Tag:    p.Tag,
-			Server: firstNonEmpty(p.Server, st.Server),
-			Port:   p.Port,
+			Kind:    "profile",
+			Type:    p.Type,
+			Name:    p.Name,
+			Tag:     p.Tag,
+			Server:  "127.0.0.1",
+			Port:    p.Port,
+			Profile: &p,
+			Route:   firstNonEmpty(routes[p.Tag], fallback),
 		})
 	}
-	for _, outbound := range outbounds {
+	for _, raw := range outbounds {
+		outbound, _ := raw.(map[string]any)
+		tag, _ := outbound["tag"].(string)
+		if outbound["type"] != "http" || tag == "" {
+			continue
+		}
+		server, _ := outbound["server"].(string)
+		port, _ := numberAsInt(outbound["server_port"])
 		targets = append(targets, nodeTestTarget{
 			Kind:   "exit",
-			Type:   outbound.Type,
-			Tag:    outbound.Tag,
-			Server: outbound.Server,
-			Port:   outbound.Port,
+			Type:   "http",
+			Tag:    tag,
+			Server: server,
+			Port:   port,
+			Exit:   outbound,
 		})
 	}
 	return targets, nil
@@ -1217,9 +1293,21 @@ func testNodeTarget(target nodeTestTarget, timeout time.Duration) nodeTestResult
 		return result
 	}
 
-	address := nodeTestAddress(target)
 	start := time.Now()
-	conn, err := net.DialTimeout("tcp", address, timeout)
+	dialer := net.Dialer{Deadline: start.Add(timeout)}
+	conn, err := dialer.Dial("tcp", nodeTestAddress(target))
+	if err != nil && target.Kind == "profile" && target.Server == "127.0.0.1" {
+		// The generated "::" listener can be IPv6-only. Share the original deadline.
+		target.Server = "::1"
+		var v6Err error
+		conn, v6Err = dialer.Dial("tcp", nodeTestAddress(target))
+		if v6Err == nil {
+			result.Target = target
+			err = nil
+		} else {
+			err = fmt.Errorf("%w; IPv6 fallback: %v", err, v6Err)
+		}
+	}
 	result.Duration = time.Since(start)
 	if err != nil {
 		result.Err = err
@@ -1692,6 +1780,12 @@ func showStatus(app appConfig, stdout io.Writer) error {
 func serviceStatus(app appConfig) string {
 	if runtime.GOOS != "linux" {
 		return "not available on " + runtime.GOOS
+	}
+	if usesOpenRC(app) {
+		if err := exec.Command("rc-service", app.service, "status").Run(); err != nil {
+			return "OpenRC stopped or status unavailable"
+		}
+		return "OpenRC running"
 	}
 	if _, err := exec.LookPath("systemctl"); err == nil {
 		out, err := exec.Command("systemctl", "is-active", app.service).Output()
@@ -2462,18 +2556,20 @@ func writeConfig(path string, cfg map[string]any) (writeResult, error) {
 	return wr, nil
 }
 
-func restoreBackup(path, backup string, stderr io.Writer) {
+func restoreBackup(path, backup string, stderr io.Writer) bool {
 	if backup == "" {
-		return
+		return false
 	}
 	data, err := os.ReadFile(backup)
 	if err != nil {
 		fmt.Fprintf(stderr, "warning: cannot read backup %s: %v\n", backup, err)
-		return
+		return false
 	}
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		fmt.Fprintf(stderr, "warning: cannot restore backup %s: %v\n", backup, err)
+		return false
 	}
+	return true
 }
 
 func checkSingBoxConfig(configPath string) error {

@@ -240,7 +240,10 @@ func TestCollectNodeTestTargetsIncludesProfilesAndHTTPExits(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := baseConfig()
-	appendOutbound(cfg, map[string]any{"type": "http", "tag": "http-proxy", "server": "proxy.example.com", "server_port": 8080})
+	appendOutbound(cfg, map[string]any{"type": "http", "tag": "http-proxy", "server": "proxy.example.com", "server_port": 8080, "username": "user", "password": "test"})
+	if err := setInboundExitRules(cfg, []string{"ss-tw"}, "http-proxy"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := writeConfig(app.configPath, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -252,11 +255,53 @@ func TestCollectNodeTestTargetsIncludesProfilesAndHTTPExits(t *testing.T) {
 	if len(targets) != 2 {
 		t.Fatalf("targets len = %d, want 2: %#v", len(targets), targets)
 	}
-	if targets[0].Kind != "profile" || targets[0].Server != "example.com" || targets[0].Port != 52501 {
+	if targets[0].Kind != "profile" || targets[0].Server != "127.0.0.1" || targets[0].Port != 52501 {
 		t.Fatalf("unexpected profile target: %#v", targets[0])
 	}
 	if targets[1].Kind != "exit" || targets[1].Tag != "http-proxy" || targets[1].Server != "proxy.example.com" {
 		t.Fatalf("unexpected exit target: %#v", targets[1])
+	}
+	exit, err := probeOutbound(targets[1])
+	if err != nil || targets[0].Route != "http-proxy" || exit["username"] != "user" || exit["password"] != "test" {
+		t.Fatal("missing configured exit or HTTP authentication")
+	}
+}
+
+func TestProfileTestUsesLoopbackInsteadOfPublicServer(t *testing.T) {
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		t.Run(host, func(t *testing.T) {
+			listener, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+			if err != nil {
+				if host == "::1" {
+					t.Skipf("IPv6 loopback unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			dir := t.TempDir()
+			app := appConfig{
+				configPath: filepath.Join(dir, "config.json"),
+				statePath:  filepath.Join(dir, "state.json"),
+			}
+			st := stateFile{
+				Server: "192.0.2.1",
+				Profiles: []profile{{
+					Type: "vless-reality", Tag: "vless-local", Server: "192.0.2.2",
+					Port: listener.Addr().(*net.TCPAddr).Port,
+				}},
+			}
+			if err := saveState(app.statePath, st); err != nil {
+				t.Fatal(err)
+			}
+			targets, err := collectNodeTestTargets(app)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := testNodeTarget(targets[0], defaultNodeTestTimeout)
+			if result.Err != nil || nodeTestAddress(result.Target) != listener.Addr().String() {
+				t.Fatalf("wrong local target: %+v", result)
+			}
+		})
 	}
 }
 
