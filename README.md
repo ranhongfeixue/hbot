@@ -33,16 +33,18 @@ build-linux.bat
 
 It creates both `hbot-linux-amd64` and `hbot-linux-arm64`.
 
-GitHub Actions: **Actions → Build Linux → Run workflow**. Pushes to `master` or `main` and `v*` tags also trigger the build. Download the two individual binaries from the run's **Artifacts** section. The workflow does not publish a Release or deploy anything.
+GitHub Actions: **Actions → Build Linux → Run workflow**. Pushes to `master` or `main` and `v*` tags also trigger the build.
 
 ## Publish
 
-Create a GitHub Release and upload only these assets:
+After both builds succeed, GitHub Actions publishes these two uncompressed binaries to **Releases**:
 
 ```text
 hbot-linux-amd64
 hbot-linux-arm64
 ```
+
+Branch builds on `master` and `main` increment the patch number (for example, `v0.0.03` → `v0.0.04`). A `v*` tag build uses that tag. Re-running an already published commit does not overwrite its release. The installer uses the latest release by default.
 
 The installer script stays in the Git repository. Use jsDelivr first because `raw.githubusercontent.com` can return `429 Too Many Requests` on shared NAT IPs.
 
