@@ -12,6 +12,7 @@ It is intentionally narrow:
 - add Shadowsocks and VLESS TCP Reality inbounds
 - add HTTP exit outbounds
 - route selected inbound nodes through selected exits
+- share one port between clients with separate credentials and exits
 - export Clash `proxies` config
 - show status, start, restart, and stop `sing-box`
 
@@ -115,6 +116,7 @@ After setup, it opens the function menu:
 9) test
 10) remove
 11) dns
+12) add client (share port)
 0) exit
 ```
 
@@ -155,6 +157,19 @@ VLESS Reality defaults:
 - fingerprint: `chrome`
 
 After a profile is added, hbot checks the generated sing-box config and restarts sing-box so the new inbound takes effect immediately.
+
+## Share a port between clients
+
+For example, to have two clients use port `11001` but different HTTP exits:
+
+1. Add both HTTP exits with `4) add exit`.
+2. Use `1) add` to create `Alice` on `11001` (or use an existing profile). Use `5) rules` to assign Alice to the first exit.
+3. Choose `12) add client (share port)`, select the listener on `11001`, enter `Bob`, and select the second exit. Alternatively, enter an existing port in `1) add` with the same protocol and confirm sharing.
+4. Use `2) export` to give each client its **own** profile. `3) status` and `9) test` show each client's route separately.
+
+The first client keeps its credentials and route. Shared Shadowsocks (`aes-256-gcm`) clients use different passwords. Shared VLESS Reality clients use different UUIDs with the same listener, SNI and Reality settings. Two devices using the same credentials count as one client. Do not mix protocols on a port.
+
+`5) rules` can reassign one client without changing the others. `10) remove` revokes the selected credentials and only deletes the listener when the last client is removed. Changes restart sing-box, briefly interrupting existing connections. Back up both `state.json` and `config.json` before downgrading: older hbot versions do not understand shared listeners.
 
 ## Status
 
@@ -214,6 +229,15 @@ hbot writes sing-box route rules in this shape:
 
 Only selected profiles get explicit rules. Profiles without rules keep the default direct/own exit.
 
+For shared ports, hbot matches both `inbound` and `auth_user`. For example, two rules can share a listener:
+
+```json
+[
+  {"inbound": ["ss-alice"], "auth_user": ["Alice"], "action": "route", "outbound": "http-one"},
+  {"inbound": ["ss-alice"], "auth_user": ["Bob"], "action": "route", "outbound": "http-two"}
+]
+```
+
 ## Test Nodes
 
 Choose `9) test` to check saved profiles and HTTP exits. This is read-only and requires `sing-box` in `PATH`.
@@ -237,8 +261,8 @@ Choose `remove` to delete either profile/inbound nodes or HTTP exit nodes.
 Removing a profile:
 
 - deletes it from `/etc/hbot/state.json`
-- removes its sing-box inbound
-- removes that inbound tag from route rules
+- removes only its user and routing rule if other clients share the port
+- removes the inbound and its route references when no clients remain
 - restarts sing-box
 
 Removing an HTTP exit:

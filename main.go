@@ -53,6 +53,7 @@ type profile struct {
 	Type          string `json:"type"`
 	Name          string `json:"name"`
 	Tag           string `json:"tag"`
+	InboundTag    string `json:"inbound_tag,omitempty"` // Shared listener; Tag remains the unique profile ID.
 	Server        string `json:"server,omitempty"`
 	Port          int    `json:"port"`
 	Method        string `json:"method,omitempty"`
@@ -273,6 +274,7 @@ func cmdPanel(app appConfig, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stdout, "  9) test")
 		fmt.Fprintln(stdout, "  10) remove")
 		fmt.Fprintln(stdout, "  11) dns")
+		fmt.Fprintln(stdout, "  12) add client (share port)")
 		fmt.Fprintln(stdout, "  0) exit")
 		choice, err := promptLine(reader, stdout, "Choice: ")
 		if err != nil {
@@ -324,10 +326,14 @@ func cmdPanel(app appConfig, stdout, stderr io.Writer) error {
 			if err := dnsInteractive(app, reader, stdout, stderr); err != nil {
 				fmt.Fprintf(stderr, "error: %v\n", err)
 			}
+		case "12", "add client", "add-client":
+			if err := addClientInteractive(app, reader, stdout, stderr); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+			}
 		case "0", "q", "quit", "exit":
 			return nil
 		default:
-			fmt.Fprintln(stdout, "please choose add, export, status, add exit, rules, restart, start, stop, test, remove, dns, or exit")
+			fmt.Fprintln(stdout, "please choose a menu number (0-12)")
 		}
 	}
 }
@@ -726,6 +732,24 @@ func addInteractive(app appConfig, opts addOptions, reader *bufio.Reader, stdout
 		return err
 	}
 
+	st, err := loadState(app.statePath)
+	if err != nil {
+		return err
+	}
+	for _, p := range st.Profiles {
+		if p.Port != port {
+			continue
+		}
+		if p.Type != protocol {
+			return fmt.Errorf("port %d already uses %s; shared clients must use the same protocol", port, p.Type)
+		}
+		yes, err := promptYesNo(reader, stdout, "Port already in use. Add a separate client on this listener? [y/N]: ", false)
+		if err != nil || !yes {
+			return err
+		}
+		return promptClientExit(app, p.listenerTag(), name, reader, stdout, stderr)
+	}
+
 	if protocol == "ss" {
 		return addSS(app, ssAddOptions{
 			Name:    name,
@@ -859,6 +883,9 @@ func addSS(app appConfig, opts ssAddOptions, stdout, stderr io.Writer) error {
 	}
 
 	tag := uniqueTag("ss", opts.Name)
+	if err := checkProfileID(st, tag); err != nil {
+		return err
+	}
 	inbound := map[string]any{
 		"type":        "shadowsocks",
 		"tag":         tag,
@@ -996,6 +1023,9 @@ func addVLESSReality(app appConfig, opts vlessRealityAddOptions, stdout, stderr 
 	}
 
 	tag := uniqueTag("vless", opts.Name)
+	if err := checkProfileID(st, tag); err != nil {
+		return err
+	}
 	inbound := map[string]any{
 		"type":        "vless",
 		"tag":         tag,
@@ -1225,7 +1255,7 @@ func collectNodeTestTargets(app appConfig) ([]nodeTestTarget, error) {
 	}
 
 	outbounds, _ := cfg["outbounds"].([]any)
-	routes := inboundExitMap(cfg)
+	routes := profileExitMap(cfg, st.Profiles)
 	route, _ := cfg["route"].(map[string]any)
 	fallback, _ := route["final"].(string)
 	if fallback == "" && len(outbounds) > 0 {
@@ -1537,6 +1567,10 @@ func removeProfiles(app appConfig, tags []string, restart bool, stdout, stderr i
 	}
 
 	selected := stringSet(tags)
+	removeListeners, err := detachClients(cfg, st.Profiles, selected)
+	if err != nil {
+		return err
+	}
 	keptProfiles := make([]profile, 0, len(st.Profiles))
 	profilesRemoved := 0
 	for _, p := range st.Profiles {
@@ -1548,8 +1582,8 @@ func removeProfiles(app appConfig, tags []string, restart bool, stdout, stderr i
 	}
 	st.Profiles = keptProfiles
 
-	inboundsRemoved := removeTaggedItems(cfg, "inbounds", selected)
-	routeCleanup := removeInboundTagsFromRouteRules(cfg, tags)
+	inboundsRemoved := removeTaggedItems(cfg, "inbounds", stringSet(removeListeners))
+	routeCleanup := removeInboundTagsFromRouteRules(cfg, removeListeners)
 	if profilesRemoved == 0 && inboundsRemoved == 0 {
 		return errors.New("no matching profiles")
 	}
@@ -1646,11 +1680,7 @@ func rulesInteractive(app appConfig, reader *bufio.Reader, stdout, stderr io.Wri
 		return nil
 	}
 
-	tags := make([]string, 0, len(selected))
-	for _, p := range selected {
-		tags = append(tags, p.Tag)
-	}
-	if err := setInboundExitRules(cfg, tags, outboundTag); err != nil {
+	if err := setProfileExitRules(cfg, selected, outboundTag); err != nil {
 		return err
 	}
 
@@ -1742,7 +1772,7 @@ func showStatus(app appConfig, stdout io.Writer) error {
 		fmt.Fprintf(stdout, "config: %s (%s)\n", app.configPath, singBoxCheckStatus(app.configPath))
 	}
 
-	exits := inboundExitMap(cfg)
+	exits := profileExitMap(cfg, st.Profiles)
 	fmt.Fprintln(stdout, "profiles:")
 	if stateErr != nil || len(st.Profiles) == 0 {
 		fmt.Fprintln(stdout, "  none")
@@ -1752,7 +1782,11 @@ func showStatus(app appConfig, stdout io.Writer) error {
 			if exitTag == "" {
 				exitTag = "direct (own)"
 			}
-			fmt.Fprintf(stdout, "  %d) %s  %s  :%d  tag=%s  exit=%s\n", i+1, p.Type, p.Name, p.Port, p.Tag, exitTag)
+			fmt.Fprintf(stdout, "  %d) %s  %s  :%d  tag=%s  exit=%s", i+1, p.Type, p.Name, p.Port, p.Tag, exitTag)
+			if p.InboundTag != "" {
+				fmt.Fprintf(stdout, "  listener=%s  user=%s", p.InboundTag, p.Name)
+			}
+			fmt.Fprintln(stdout)
 		}
 	}
 
@@ -2422,7 +2456,7 @@ func inboundExitMap(cfg map[string]any) map[string]string {
 	rules, _ := route["rules"].([]any)
 	for _, raw := range rules {
 		rule, ok := raw.(map[string]any)
-		if !ok {
+		if !ok || rule["auth_user"] != nil {
 			continue
 		}
 		outbound := routeRuleOutbound(rule)
@@ -2465,7 +2499,11 @@ func routeRuleOutbound(rule map[string]any) string {
 }
 
 func inboundTagsFromRule(rule map[string]any) []string {
-	switch raw := rule["inbound"].(type) {
+	return ruleStrings(rule["inbound"])
+}
+
+func ruleStrings(value any) []string {
+	switch raw := value.(type) {
 	case string:
 		if strings.TrimSpace(raw) == "" {
 			return nil
